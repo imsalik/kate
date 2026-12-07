@@ -2,7 +2,7 @@ import type { View } from "../../types";
 import { C } from "../theme";
 
 // Pod picker — shown when a workload resolves to more than one pod. Row 0
-// merges every pod's logs; the rest tail one pod. Pods arrive running-first,
+// merges every running pod's logs; the rest tail one pod. Pods arrive running-first,
 // newest-first. Keyboard handling lives in App.
 export function PodPickView({
   view,
@@ -12,7 +12,7 @@ export function PodPickView({
   height: number;
 }) {
   const viewH = Math.max(1, height - 1);
-  const items = [`◆ ${view.kindId.replace(/s$/, "")} logs · ${view.pods.length} pods`, ...view.pods];
+  const items = [`◆ ${view.kindId.replace(/s$/, "")} logs · all running pods`, ...view.pods];
   const start = Math.min(
     Math.max(0, view.index - Math.floor(viewH / 2)),
     Math.max(0, items.length - viewH),
