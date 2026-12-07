@@ -1,5 +1,5 @@
 import type { Status, View } from "../../types";
-import { canDescribe, canPortForward, canDelete, canExec, isDynamicKind } from "../../k8s";
+import { canDescribe, canDrillToPods, canPortForward, canDelete, canExec, isDynamicKind } from "../../k8s";
 import { C } from "../theme";
 
 type Hint = [key: string, label: string];
@@ -61,7 +61,7 @@ export function Footer({
 
   let hints: Hint[];
   if (view.kind === "logs")
-    hints = [["k/j", "scroll"], ["/", "search"], ["n/N", "next/prev"], ["w", "wrap"], ["c", "copy"], ["G", "live"], ["esc", "back"]];
+    hints = [["k/j", "scroll"], ["/", "search"], ["n/N", "next/prev"], ["w", "wrap"], ["t", "time"], ["c", "copy"], ["G", "live"], ["esc", "back"]];
   else if (view.kind === "describe")
     hints = [["j/k", "scroll"], ["/", "search"], ["n/N", "next/prev"], ["g/G", "top/bot"], ["c", "copy"], ["esc", "back"]];
   else if (view.kind === "containers")
@@ -85,6 +85,7 @@ export function Footer({
   else {
     hints = [["j/k", "move"], ["h/l", "panes"], [":", "cmd"], ["/", "filter"], ["a", "all-ns"], ["n", "ns"], ["⌃b", sidebarCollapsed ? "menu" : "hide"]];
     if (canDescribe(kindId)) hints.push(["d", "describe"]);
+    if (canDrillToPods(kindId) && kindId !== "pods") hints.push(["⇧l", `${kindId.replace(/s$/, "")} logs`]);
     if (editEnabled && canDelete(kindId)) hints.push(["⇧d", kindId === "helm" ? "uninstall" : "delete"]);
     if (canPortForward(kindId)) hints.push(["f", "port-fwd"]);
     if (canExec(kindId)) hints.push(["s", "shell"]);

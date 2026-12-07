@@ -88,14 +88,13 @@ async function createCliRendererWithoutSetup(config: CliRendererConfig): Promise
   return new CliRenderer(ziglib, rendererPtr, stdin, stdout, width, height, config);
 }
 
-// Stopping a log follow aborts the underlying request; under Bun the kube
-// client's abort listener throws an AbortError that can surface through THREE
-// different channels — a sync throw, an unhandled rejection, or (because event
-// dispatch reports listener errors out-of-band) an uncaught exception. All are
-// expected and harmless on teardown, so swallow exactly AbortError on each
-// channel and let everything else propagate.
+// Aborting a request (log follow, port-forward) can surface an AbortError on
+// an unexpected channel: a rejection, an uncaught exception, or wrapped by an
+// EventEmitter with no 'error' listener (ERR_UNHANDLED_ERROR, error in
+// `context`). All are harmless, so swallow exactly those.
 function isAbort(err: any): boolean {
-  return err?.name === "AbortError" || err?.code === 20;
+  if (err?.code === "ERR_UNHANDLED_ERROR" && err?.context) return isAbort(err.context);
+  return err?.name === "AbortError" || err?.code === 20 || err?.code === "ABORT_ERR";
 }
 
 // openConsoleOnError:false stops opentui from auto-popping its debug console

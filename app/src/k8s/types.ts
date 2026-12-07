@@ -69,3 +69,9 @@ export interface Kind {
   group: string; // sidebar section header
   aliases?: string[]; // extra `:cmd` matches (CRD shortNames/singular)
 }
+
+// One container to follow logs from.
+export interface LogTarget {
+  pod: string;
+  container: string;
+}

@@ -24,6 +24,7 @@ export type {
   CellColor,
   ContainerInfo,
   ContextInfo,
+  LogTarget,
   PortEntry,
   PortForwardEntry,
   Kind,

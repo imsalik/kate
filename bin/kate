@@ -53,6 +53,9 @@ fi
 
 # Kill any prior kate instance first. `bun run` has no file-watch, so a lingering
 # old process would keep running stale code — restarting must mean a clean start.
-pkill -f "bun run $APP_DIR/src/main.tsx" 2>/dev/null || true
+# KATE_KEEP_OTHERS=1 skips this (test instances beside a running kate).
+if [ "${KATE_KEEP_OTHERS:-0}" != "1" ]; then
+  pkill -f "bun run $APP_DIR/src/main.tsx" 2>/dev/null || true
+fi
 
 exec bun run "$APP_DIR/src/main.tsx" "$@"

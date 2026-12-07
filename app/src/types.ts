@@ -24,7 +24,8 @@ export type View =
   | { kind: "containers"; pod: { namespace: string; name: string }; items: ContainerInfo[]; index: number; action?: "logs" | "shell" }
   // pod picker shown when a workload (job/deployment/…) has several pods; Enter
   // drills into the chosen pod's logs. `subtitle` is the parent workload name.
-  | { kind: "podpick"; namespace: string; pods: string[]; index: number; subtitle: string }
+  // Row 0 is "all pods" (merged logs); row i is pods[i - 1].
+  | { kind: "podpick"; kindId: string; name: string; namespace: string; pods: string[]; index: number; subtitle: string }
   // search/searchInput/matchIdx mirror the logs view: `/` opens the entry bar,
   // typing highlights matches live, n/N walk them. "" search == off.
   | { kind: "describe"; subtitle: string; text: string; scroll: number; loading: boolean; search: string; searchInput: boolean; matchIdx: number }
@@ -40,6 +41,25 @@ export type View =
   // wrap: soft-wrap long lines instead of truncating (toggled with `w`).
   // search: the active highlight term ("" == off); searchInput: the `/` entry
   // bar is open and keystrokes edit the term; matchIdx: the n/N-selected match.
-  | { kind: "logs"; subtitle: string; text: string; bottomOffset: number; streaming: boolean; wrap: boolean; search: string; searchInput: boolean; matchIdx: number };
+  // lines/src/tags/tagW/live come from LogTail.render: src[i] is line i's
+  // source, tags are per-source pod tags (merged view only, else empty), live
+  // marks sources still streaming. timestamps: show the server timestamp column.
+  | {
+      kind: "logs";
+      subtitle: string;
+      multi: boolean;
+      lines: string[];
+      src: number[];
+      tags: string[];
+      tagW: number;
+      live: boolean[];
+      skipped: number;
+      timestamps: boolean;
+      bottomOffset: number;
+      wrap: boolean;
+      search: string;
+      searchInput: boolean;
+      matchIdx: number;
+    };
 
 export type Status = { kind: "info" | "error"; text: string } | null;

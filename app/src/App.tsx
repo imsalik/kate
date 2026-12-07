@@ -1,8 +1,10 @@
 import { useRenderer, useTerminalDimensions, useKeyboard } from "@opentui/react";
+import type { PasteEvent } from "@opentui/core";
 import { useEffect, useMemo, useRef, useState } from "react";
 
 import { Client, kindById, canDescribe, canPortForward, canViewLogs, canDrillToPods, canDelete, canExec, isDynamicKind, setDynamicKinds, crdToKind } from "./k8s";
-import type { Table } from "./k8s";
+import type { LogTarget, Table } from "./k8s";
+import { LogTail } from "./logtail";
 import type { Focus, Status, View } from "./types";
 import { runPodShell } from "./shell";
 import { fuzzyScore } from "./lib/fuzzy";
@@ -46,10 +48,9 @@ export function App() {
   if (!clientRef.current) clientRef.current = new Client();
   const client = clientRef.current;
 
-  // Live-log plumbing: the stream writes into a ref buffer (cheap, high-freq),
-  // and a timer flushes it into view state a few times a second.
-  const logAbortRef = useRef<AbortController | null>(null);
-  const logBufRef = useRef<string>("");
+  // Live-log plumbing: follows write into a LogTail (cheap, high-freq), and a
+  // timer flushes it into view state only when it changed.
+  const tailRef = useRef<LogTail | null>(null);
 
   // Refresh plumbing: `loadKeyRef` is the current selector (kind/ns/ctx) so we
   // can tell a real navigation from a silent background poll; `tableSigRef` is a
@@ -243,27 +244,36 @@ export function App() {
     return () => clearInterval(id);
   }, [inputMode, inList]);
 
-  // Flush the live-log buffer into the view while a logs stream is open.
-  const streamingLogs = view.kind === "logs" && view.streaming;
+  // Flush the log tail into the view while a logs view is open, skipping
+  // ticks where nothing changed; re-resolve its pods every few seconds so new
+  // and restarted ones get attached.
+  const logsOpen = view.kind === "logs";
   useEffect(() => {
-    if (!streamingLogs) return;
-    const countLines = (s: string) => (s === "" ? 0 : s.replace(/\n$/, "").split("\n").length);
-    const flush = () =>
+    if (!logsOpen) return;
+    let seen = -1;
+    const flush = () => {
+      const tail = tailRef.current;
+      if (!tail || tail.version === seen) return;
+      seen = tail.version;
+      const added = tail.takeAdded();
       setView((v) => {
         if (v.kind !== "logs") return v;
-        const text = logBufRef.current;
-        // bottomOffset === 0 means "follow the live tail" → always show the end.
-        if (v.bottomOffset === 0) return { ...v, text };
-        // Scrolled up (paused): incoming lines must not yank what you're reading.
-        // bottomOffset counts lines up from the bottom, so grow it by the number
-        // of newly appended lines to keep the same absolute lines on screen.
-        const added = Math.max(0, countLines(text) - countLines(v.text));
-        return { ...v, text, bottomOffset: Math.min(logMaxOffset(text), v.bottomOffset + added) };
+        const r = tail.render(v.timestamps);
+        // bottomOffset === 0 follows the live tail. Scrolled up (paused), grow
+        // it by the newly added lines so the same lines stay on screen.
+        const bottomOffset = v.bottomOffset === 0 ? 0 : Math.min(logMaxOffset(r.lines), v.bottomOffset + added);
+        return { ...v, ...r, skipped: tail.skipped, bottomOffset };
       });
+    };
     flush();
-    const id = setInterval(flush, 250);
-    return () => clearInterval(id);
-  }, [streamingLogs]);
+    const fid = setInterval(flush, 120);
+    const rid = setInterval(() => tailRef.current?.refresh().catch(() => {}), 3000);
+    return () => {
+      clearInterval(fid);
+      clearInterval(rid);
+      stopLogStream();
+    };
+  }, [logsOpen]);
 
   // Copy-on-selection: when a mouse selection finishes, push it to the system
   // clipboard via OSC 52 (works over SSH/tmux). Log & describe lines are marked
@@ -284,11 +294,7 @@ export function App() {
   // Tear the stream down if the app exits while it's open.
   useEffect(
     () => () => {
-      try {
-        logAbortRef.current?.abort();
-      } catch {
-        /* expected on teardown */
-      }
+      tailRef.current?.stop();
       client.stopAllForwards();
     },
     [],
@@ -346,15 +352,9 @@ export function App() {
   }, [cmdCandidates.length]);
 
   // ----- actions ----------------------------------------------------------
-  // Aborting the follow stream can throw synchronously under Bun (not just as a
-  // rejection), so always go through this guarded stopper.
   function stopLogStream() {
-    try {
-      logAbortRef.current?.abort();
-    } catch {
-      /* expected on teardown */
-    }
-    logAbortRef.current = null;
+    tailRef.current?.stop();
+    tailRef.current = null;
   }
 
   function goBack() {
@@ -519,9 +519,17 @@ export function App() {
       .then((pods) => {
         if (pods.length === 0) setStatus({ kind: "error", text: `no pods found for ${r.name}` });
         else if (pods.length === 1) logsForPod(r.namespace, pods[0]!);
-        else pushView({ kind: "podpick", namespace: r.namespace, pods, index: 0, subtitle: r.name });
+        else pushView({ kind: "podpick", kindId, name: r.name, namespace: r.namespace, pods, index: 0, subtitle: r.name });
       })
       .catch((e: any) => setStatus({ kind: "error", text: e?.message ?? String(e) }));
+  }
+
+  // Merged logs of every running pod behind the selected workload/service
+  // (k9s-style), each line tagged with its pod.
+  function workloadLogsSelected() {
+    const r = rows[rowIndex];
+    if (!r || kindId === "pods" || !canDrillToPods(kindId)) return;
+    startWorkloadLogs(kindId, r.namespace, r.name);
   }
 
   // Shell into the selected pod (k9s `s`). One container shells straight in;
@@ -552,22 +560,29 @@ export function App() {
     else setStatus({ kind: "error", text: `shell: ${res.message ?? "session ended with an error"}` });
   }
 
-  function startLogs(pod: { namespace: string; name: string }, container: string) {
+  function openTail(subtitle: string, namespace: string, multi: boolean, resolve: () => Promise<LogTarget[]>, initial?: LogTarget[]) {
     stopLogStream();
-    logBufRef.current = "";
+    const tail = new LogTail(
+      (t, onLine, onEnd, o) => client.followLogs(namespace, t.pod, t.container, onLine, onEnd, { ...o, timestamps: true }),
+      multi,
+      resolve,
+    );
+    tailRef.current = tail;
+    pushView({
+      kind: "logs", subtitle, multi, lines: [], src: [], tags: [], tagW: 0, live: [], skipped: 0,
+      timestamps: false, bottomOffset: 0, wrap: false, search: "", searchInput: false, matchIdx: 0,
+    });
+    if (initial) tail.sync(initial);
+    else tail.refresh().catch((e: any) => setStatus({ kind: "error", text: e?.message ?? String(e) }));
+  }
+
+  function startLogs(pod: { namespace: string; name: string }, container: string) {
     const label = container ? `${pod.namespace}/${pod.name} · ${container}` : `${pod.namespace}/${pod.name}`;
-    pushView({ kind: "logs", subtitle: label, text: "", bottomOffset: 0, streaming: true, wrap: false, search: "", searchInput: false, matchIdx: 0 });
-    client
-      .streamPodLogs(pod.namespace, pod.name, (chunk) => {
-        logBufRef.current += chunk;
-      }, { container: container || undefined })
-      .then((ac) => {
-        logAbortRef.current = ac;
-      })
-      .catch((e: any) => {
-        logBufRef.current = `error: ${e?.message ?? e}`;
-        setView((v) => (v.kind === "logs" ? { ...v, text: logBufRef.current, streaming: false } : v));
-      });
+    openTail(label, pod.namespace, false, () => client.logTargets("pods", pod.namespace, pod.name, container), [{ pod: pod.name, container }]);
+  }
+
+  function startWorkloadLogs(kind: string, namespace: string, name: string) {
+    openTail(`${namespace}/${name} · ${kind.replace(/s$/, "")} logs`, namespace, true, () => client.logTargets(kind, namespace, name));
   }
 
   // Open the Namespaces list (a real resource list now, so it shows in the
@@ -747,9 +762,8 @@ export function App() {
   // Max scroll-up for the logs view, in lines (0 == live tail). Clamps
   // bottomOffset so paging/scrolling up can't overshoot the top — overshooting
   // is what left the view "stuck" until you scrolled all the way back down.
-  function logMaxOffset(text: string): number {
-    const n = text === "" ? 0 : text.replace(/\n$/, "").split("\n").length;
-    return Math.max(0, n - Math.max(1, paneInnerH - 1));
+  function logMaxOffset(lines: string[]): number {
+    return Math.max(0, lines.length - Math.max(1, paneInnerH - 1));
   }
   // Same idea for the describe view's top-down scroll offset.
   function describeMaxScroll(text: string, loading: boolean): number {
@@ -758,11 +772,6 @@ export function App() {
   }
 
   // ----- logs search (highlight + jump) -----------------------------------
-  // Split a log buffer into lines the same way LogsView does, so match line
-  // numbers line up with what's drawn.
-  function logLines(text: string): string[] {
-    return text === "" ? [] : text.replace(/\n$/, "").split("\n");
-  }
   // The visible row count LogsView uses (its height is paneInnerH, minus the
   // status row). Matters because we scroll a match toward the middle of it, and
   // it must match logMaxOffset's clamp so a jump can't overshoot the top.
@@ -798,7 +807,7 @@ export function App() {
       if (v.kind !== "logs") return v;
       const term = edit(v.search);
       if (!term) return { ...v, search: "", matchIdx: 0 };
-      const lines = logLines(v.text);
+      const lines = v.lines;
       const ms = findMatches(lines, term);
       if (ms.length === 0) return { ...v, search: term, matchIdx: 0 };
       const viewH = logsViewH();
@@ -811,7 +820,7 @@ export function App() {
   function jumpMatch(dir: 1 | -1) {
     setView((v) => {
       if (v.kind !== "logs" || !v.search) return v;
-      const lines = logLines(v.text);
+      const lines = v.lines;
       const ms = findMatches(lines, v.search);
       if (ms.length === 0) return v;
       const next = (v.matchIdx + dir + ms.length) % ms.length;
@@ -850,6 +859,41 @@ export function App() {
       return { ...v, matchIdx: next, scroll: describeScrollForLine(ms[next]!.line, lines.length) };
     });
   }
+
+  // Bracketed paste (first line only): appended to the open text entry, or a
+  // leading `:` / `/` opens the palette / filter / search with the rest.
+  const onPasteRef = useRef<(t: string) => void>(() => {});
+  onPasteRef.current = (raw) => {
+    const t = raw.split(/\r?\n/)[0] ?? "";
+    if (!t) return;
+    if (cmdMode) return setCmd((c) => c + t);
+    if (searchMode) return setQuery((q) => q + t);
+    if ((view.kind === "logs" || view.kind === "describe") && view.searchInput)
+      return (view.kind === "logs" ? applyLogSearch : applyDescribeSearch)((s) => s + t);
+    if (view.kind === "portpick") return;
+    if (t[0] === ":") {
+      setCmd(t.slice(1));
+      setCmdSel(0);
+      return setCmdMode(true);
+    }
+    if (t[0] !== "/") return;
+    if (view.kind === "logs" || view.kind === "describe") {
+      setView((v) => (v.kind === "logs" || v.kind === "describe" ? { ...v, searchInput: true, search: "", matchIdx: 0 } : v));
+      return (view.kind === "logs" ? applyLogSearch : applyDescribeSearch)(() => t.slice(1));
+    }
+    if (view.kind === "list") {
+      setQuery(t.slice(1));
+      setSearchMode(true);
+    }
+  };
+  useEffect(() => {
+    const dec = new TextDecoder();
+    const onPaste = (e: PasteEvent) => onPasteRef.current(dec.decode(e.bytes));
+    renderer.keyInput.on("paste", onPaste);
+    return () => {
+      renderer.keyInput.off("paste", onPaste);
+    };
+  }, [renderer]);
 
   // Copy text to the system clipboard (native helper, OSC 52 fallback) and
   // report the outcome in the footer.
@@ -903,7 +947,7 @@ export function App() {
               ...v,
               bottomOffset:
                 dir === "up"
-                  ? Math.min(logMaxOffset(v.text), v.bottomOffset + STEP)
+                  ? Math.min(logMaxOffset(v.lines), v.bottomOffset + STEP)
                   : Math.max(0, v.bottomOffset - STEP),
             }
           : v,
@@ -920,7 +964,7 @@ export function App() {
       );
     if (view.kind === "podpick")
       return setView((v) =>
-        v.kind === "podpick" ? { ...v, index: Math.min(v.pods.length - 1, Math.max(0, v.index + d)) } : v,
+        v.kind === "podpick" ? { ...v, index: Math.min(v.pods.length, Math.max(0, v.index + d)) } : v,
       );
     if (view.kind === "forwards") {
       const n = client.listForwards().length;
@@ -1024,7 +1068,7 @@ export function App() {
       if (key.shift) {
         const sel = renderer.getSelection()?.getSelectedText() ?? "";
         if (sel) return copyToClipboard(sel, `${sel.split("\n").length} line(s)`);
-        if (view.kind === "logs") return copyToClipboard(view.text, "log buffer");
+        if (view.kind === "logs") return copyToClipboard(view.lines.join("\n"), "log buffer");
         if (view.kind === "describe") return copyToClipboard(view.text, "describe output");
         return;
       }
@@ -1083,11 +1127,15 @@ export function App() {
       if (key.name === "escape" || key.name === "q") return goBack();
       if (key.sequence === "/") return setView({ ...view, searchInput: true, search: "", matchIdx: 0 });
       if (view.search && key.name === "n") return jumpMatch(key.shift ? -1 : 1);
-      if (key.name === "c" || key.name === "y") return copyToClipboard(view.text, "log buffer");
+      if (key.name === "c" || key.name === "y") return copyToClipboard(view.lines.join("\n"), "log buffer");
       if (key.name === "w") return setView({ ...view, wrap: !view.wrap });
+      if (key.name === "t") {
+        const tail = tailRef.current;
+        return setView((v) => (v.kind === "logs" ? { ...v, timestamps: !v.timestamps, ...(tail ? tail.render(!v.timestamps) : {}) } : v));
+      }
       // bottomOffset counts lines scrolled UP from the live tail (0 == pinned),
       // clamped to the top so scrolling up can't overshoot and get stuck.
-      const lmax = logMaxOffset(view.text);
+      const lmax = logMaxOffset(view.lines);
       if ((key.ctrl && key.name === "u") || key.name === "pageup") return setView({ ...view, bottomOffset: Math.min(lmax, view.bottomOffset + 10) });
       if ((key.ctrl && key.name === "d") || key.name === "pagedown") return setView({ ...view, bottomOffset: Math.max(0, view.bottomOffset - 10) });
       if (key.name === "k" || key.name === "up") return setView({ ...view, bottomOffset: Math.min(lmax, view.bottomOffset + 1) });
@@ -1133,11 +1181,12 @@ export function App() {
     if (view.kind === "podpick") {
       if (key.name === "escape" || key.name === "q") return goBack();
       if (key.name === "j" || key.name === "down")
-        return setView({ ...view, index: Math.min(view.pods.length - 1, view.index + 1) });
+        return setView({ ...view, index: Math.min(view.pods.length, view.index + 1) });
       if (key.name === "k" || key.name === "up")
         return setView({ ...view, index: Math.max(0, view.index - 1) });
       if (key.name === "return" || key.name === "enter" || key.name === "l") {
-        const p = view.pods[view.index];
+        if (view.index === 0) return startWorkloadLogs(view.kindId, view.namespace, view.name);
+        const p = view.pods[view.index - 1];
         if (p) logsForPod(view.namespace, p);
         return;
       }
@@ -1299,6 +1348,7 @@ export function App() {
     if (key.shift && key.name === "d") return confirmDeleteSelected();
     if (key.name === "f") return portForwardSelected();
     if (key.name === "s") return shellSelected();
+    if (key.shift && key.name === "l" && focus === "table") return workloadLogsSelected();
 
     if (focus === "sidebar") {
       if (key.name === "j" || key.name === "down") return moveSidebar(1);
@@ -1362,7 +1412,7 @@ export function App() {
   // term changes. The view paints these; the keyboard handler recomputes its own
   // for jumps.
   const logMatches = useMemo(
-    () => (view.kind === "logs" && view.search ? findMatches(logLines(view.text), view.search) : []),
+    () => (view.kind === "logs" && view.search ? findMatches(view.lines, view.search) : []),
     [view],
   );
   const describeMatches = useMemo(

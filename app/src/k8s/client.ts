@@ -1,6 +1,6 @@
 // Client wraps the typed kube API clients plus the view state that affects every
 // fetch: which namespace we're scoped to and whether we span all of them. It
-// also owns long-lived resources — log follows and port-forward TCP servers.
+// also owns long-lived resources: port-forward TCP servers.
 
 import * as k8s from "@kubernetes/client-node";
 import { Writable, Readable, PassThrough } from "node:stream";
@@ -16,6 +16,7 @@ import type {
   CellColor,
   ContainerInfo,
   ContextInfo,
+  LogTarget,
   PortEntry,
   PortForwardEntry,
   Row,
@@ -29,7 +30,6 @@ export class Client {
   allNamespaces = false;
 
   // Assigned via buildClients() in the constructor and on every context switch.
-  log!: k8s.Log;
   objApi!: k8s.KubernetesObjectApi;
   pf!: k8s.PortForward;
   exec!: k8s.Exec;
@@ -80,7 +80,6 @@ export class Client {
 
   // (Re)build the typed API clients from the current kubeconfig context.
   private buildClients(): void {
-    this.log = new k8s.Log(this.kc);
     this.objApi = k8s.KubernetesObjectApi.makeApiClient(this.kc);
     this.pf = new k8s.PortForward(this.kc);
     this.exec = new k8s.Exec(this.kc);
@@ -171,16 +170,13 @@ export class Client {
     return res.items.map((n) => n.metadata?.name ?? "").filter(Boolean).sort();
   }
 
-  // Read pod logs (tail N lines) — one-shot, for a static snapshot.
-  async podLogs(namespace: string, name: string, tail = 500): Promise<string> {
-    return this.core.readNamespacedPodLog({ name, namespace, tailLines: tail });
-  }
-
   // Containers in a pod, for the container picker. Merges spec (names/images)
   // with live status (ready/state/restarts).
   async podContainers(namespace: string, name: string): Promise<ContainerInfo[]> {
-    const pod = await this.core.readNamespacedPod({ name, namespace });
-    const usage = await this.containerMetrics(namespace, name);
+    const [pod, usage] = await Promise.all([
+      this.core.readNamespacedPod({ name, namespace }),
+      this.containerMetrics(namespace, name),
+    ]);
     const statuses = new Map([
       ...(pod.status?.containerStatuses ?? []),
       ...(pod.status?.initContainerStatuses ?? []),
@@ -436,7 +432,10 @@ export class Client {
   // the representative pod (index 0) is the one you usually want.
   async podsFor(kindId: string, namespace: string, name: string): Promise<string[]> {
     if (kindId === "pods") return [name];
+    return (await this.workloadPods(kindId, namespace, name)).map((p) => p.metadata?.name ?? "").filter(Boolean);
+  }
 
+  private async workloadPods(kindId: string, namespace: string, name: string): Promise<k8s.V1Pod[]> {
     let labelSelector: string | undefined;
     if (kindId === "jobs") {
       labelSelector = `job-name=${name}`;
@@ -461,7 +460,7 @@ export class Client {
       const bt = new Date(b.metadata?.creationTimestamp ?? 0).getTime();
       return bt - at; // newest first
     });
-    return items.map((p) => p.metadata?.name ?? "").filter(Boolean);
+    return items;
   }
 
   listForwards(): PortForwardEntry[] {
@@ -525,42 +524,76 @@ export class Client {
     this.forwards = [];
   }
 
-  // Follow pod logs in real time (k9s-style). Calls onChunk for every chunk the
-  // API streams, after first replaying the last `tail` lines. Returns an
-  // AbortController — call .abort() to stop following and free the connection.
-  async streamPodLogs(
+  // Follow one container's logs. Complete lines go to onLine; onEnd fires once
+  // when the stream closes (err set on failure, never on abort). Reads the
+  // response with fetch's own reader rather than client-node's Log, whose
+  // node-fetch body emits an unhandled 'error' when aborted.
+  followLogs(
     namespace: string,
-    name: string,
-    onChunk: (text: string) => void,
-    opts: { container?: string; tail?: number } = {},
-  ): Promise<AbortController> {
-    const sink = new Writable({
-      write(chunk, _enc, cb) {
-        onChunk(chunk.toString());
-        cb();
-      },
-    });
-    // Stopping the follow destroys this stream, which emits 'error'; with no
-    // listener Node would throw. Swallow it — it's expected on teardown.
-    sink.on("error", () => {});
-
-    // The API 400s on an empty container name when a pod has >1 container, so
-    // resolve one up front (the caller's choice, else the first container).
-    let container = opts.container ?? "";
-    if (!container) {
-      const pod = await this.core.readNamespacedPod({ name, namespace });
-      container = pod.spec?.containers?.[0]?.name ?? "";
-    }
-    // The done-callback overload lets us swallow the AbortError that fires when
-    // the caller stops following, so it never surfaces as an unhandled rejection.
-    return this.log.log(
-      namespace,
-      name,
-      container,
-      sink,
-      () => {},
-      { follow: true, tailLines: opts.tail ?? 200, timestamps: false },
+    pod: string,
+    container: string,
+    onLine: (line: string) => void,
+    onEnd: (err?: Error) => void,
+    opts: { tail?: number; sinceTime?: string; timestamps?: boolean } = {},
+  ): AbortController {
+    const ac = new AbortController();
+    const run = async () => {
+      const cluster = this.kc.getCurrentCluster();
+      if (!cluster) throw new Error("no current cluster");
+      const q = new URLSearchParams({ follow: "true" });
+      if (container) q.set("container", container);
+      if (opts.sinceTime) q.set("sinceTime", opts.sinceTime);
+      else q.set("tailLines", String(opts.tail ?? 200));
+      if (opts.timestamps) q.set("timestamps", "true");
+      const init = await this.kc.applyToFetchOptions({ method: "GET" } as any);
+      const url = `${cluster.server.replace(/\/$/, "")}/api/v1/namespaces/${encodeURIComponent(namespace)}/pods/${encodeURIComponent(pod)}/log?${q}`;
+      const res = await fetch(url, { ...(init as any), signal: ac.signal });
+      if (!res.ok) {
+        const body = await res.text().catch(() => "");
+        let msg = body.slice(0, 200);
+        try {
+          msg = JSON.parse(body).message ?? msg;
+        } catch {
+          /* plain-text body */
+        }
+        throw new Error(msg || `${res.status} ${res.statusText}`);
+      }
+      if (!res.body) return;
+      const reader = res.body.getReader();
+      const dec = new TextDecoder();
+      let partial = "";
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        partial += dec.decode(value, { stream: true });
+        let nl: number;
+        while ((nl = partial.indexOf("\n")) >= 0) {
+          onLine(partial.slice(0, nl).replace(/\r$/, ""));
+          partial = partial.slice(nl + 1);
+        }
+      }
+      partial += dec.decode();
+      if (partial) onLine(partial);
+    };
+    run().then(
+      () => onEnd(),
+      (e: any) => onEnd(ac.signal.aborted ? undefined : e instanceof Error ? e : new Error(String(e))),
     );
+    return ac;
+  }
+
+  // Running pods behind a log target, each with its main container (see
+  // mainContainer). A single-pod target follows the given container while
+  // it's running.
+  async logTargets(kindId: string, namespace: string, name: string, container?: string): Promise<LogTarget[]> {
+    const pods = kindId === "pods" ? [await this.core.readNamespacedPod({ name, namespace })] : await this.workloadPods(kindId, namespace, name);
+    const out: LogTarget[] = [];
+    for (const p of pods) {
+      const c = container ?? mainContainer(p, name);
+      const st = [...(p.status?.containerStatuses ?? []), ...(p.status?.initContainerStatuses ?? [])].find((s) => s.name === c);
+      if (st?.state?.running) out.push({ pod: p.metadata?.name ?? "", container: c });
+    }
+    return out;
   }
 
   // Decode a helm release Secret's `data.release` into the release JSON. The
@@ -652,6 +685,21 @@ export class Client {
     }
     return res.json();
   }
+}
+
+const SIDECAR = /^(istio-proxy|linkerd-proxy|cloud-sql-proxy|cloudsql-proxy|envoy|vault-agent|.*-sidecar)$/;
+
+// The container worth tailing: the `kubectl.kubernetes.io/default-container`
+// annotation, else one named after the app or workload, else the first that
+// isn't a known proxy sidecar, else the first.
+function mainContainer(p: k8s.V1Pod, workload: string): string {
+  const cs = (p.spec?.containers ?? []).map((c) => c.name);
+  const ann = p.metadata?.annotations?.["kubectl.kubernetes.io/default-container"];
+  if (ann && cs.includes(ann)) return ann;
+  const labels = p.metadata?.labels ?? {};
+  for (const n of [labels["app.kubernetes.io/name"], labels["app"], labels["app.kubernetes.io/instance"], workload])
+    if (n && cs.includes(n)) return n;
+  return cs.find((c) => !SIDECAR.test(c)) ?? cs[0] ?? "";
 }
 
 // Server-side Table cells are mostly strings/numbers, but a few printer columns
