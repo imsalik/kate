@@ -16,6 +16,7 @@ import type {
   CellColor,
   ContainerInfo,
   ContextInfo,
+  ForwardVia,
   LogTarget,
   PortEntry,
   PortForwardEntry,
@@ -380,38 +381,36 @@ export class Client {
   }
 
   // Resolve what to port-forward for the selected row: a pod forwards itself;
-  // a workload/service resolves to a backing pod via its label selector.
-  // Returns the target pod name + its container/port pairs (k9s-style, so the
-  // dialog can show "container::port").
+  // a workload/service resolves to its ready pods (`pods` counts them; `pod`
+  // is the first). Services offer their own ports mapped to the pod's
+  // targetPort; everything else offers container ports ("container::port").
   async resolveForwardTarget(
     kindId: string,
     namespace: string,
     name: string,
-  ): Promise<{ pod: string; entries: PortEntry[] }> {
-    let podName = name;
-    if (kindId !== "pods") {
-      let labels: Record<string, string> | undefined;
-      if (kindId === "deployments") labels = (await this.apps.readNamespacedDeployment({ name, namespace })).spec?.selector?.matchLabels;
-      else if (kindId === "statefulsets") labels = (await this.apps.readNamespacedStatefulSet({ name, namespace })).spec?.selector?.matchLabels;
-      else if (kindId === "daemonsets") labels = (await this.apps.readNamespacedDaemonSet({ name, namespace })).spec?.selector?.matchLabels;
-      else if (kindId === "replicasets") labels = (await this.apps.readNamespacedReplicaSet({ name, namespace })).spec?.selector?.matchLabels;
-      else if (kindId === "services") labels = (await this.core.readNamespacedService({ name, namespace })).spec?.selector;
-      else throw new Error(`port-forward not supported for ${kindId}`);
-
-      if (!labels || Object.keys(labels).length === 0) throw new Error(`${name} has no pod selector`);
-      const labelSelector = Object.entries(labels).map(([k, v]) => `${k}=${v}`).join(",");
-      const { items } = await this.core.listNamespacedPod({ namespace, labelSelector });
-      const pod = items.find((p) => p.status?.phase === "Running") ?? items[0];
-      if (!pod?.metadata?.name) throw new Error(`no running pod found for ${name}`);
-      podName = pod.metadata.name;
+  ): Promise<{ pod: string; pods: number; entries: PortEntry[] }> {
+    let pod: k8s.V1Pod;
+    let pods = 1;
+    if (kindId === "pods") {
+      pod = await this.core.readNamespacedPod({ name, namespace });
+      // A Completed/Failed pod has no listening process: refuse up front.
+      if (pod.status?.phase !== "Running") throw new Error(`${name} is not running (${pod.status?.phase ?? "unknown"})`);
+    } else {
+      const ready = readyPods(await this.workloadPods(kindId, namespace, name));
+      if (!ready.length) throw new Error(`no running pod found for ${name}`);
+      pod = ready[0]!;
+      pods = ready.length;
     }
-
-    const pod = await this.core.readNamespacedPod({ name: podName, namespace });
-    // Forwarding only makes sense to a live pod — a Completed/Failed pod (e.g. a
-    // finished Job pod) has no listening process, so refuse instead of popping a
-    // dialog that could only fail. The error surfaces in the status line.
-    if (pod.status?.phase !== "Running") {
-      throw new Error(`${podName} is not running (${pod.status?.phase ?? "unknown"})`);
+    const podName = pod.metadata?.name ?? name;
+    if (kindId === "services") {
+      const svc = await this.core.readNamespacedService({ name, namespace });
+      const entries: PortEntry[] = [];
+      for (const p of svc.spec?.ports ?? []) {
+        if ((p.protocol ?? "TCP") !== "TCP") continue;
+        const target = podPort(pod, p.targetPort ?? p.port);
+        if (target) entries.push({ container: p.name || "port", port: p.port, target });
+      }
+      if (entries.length) return { pod: podName, pods, entries };
     }
     const entries: PortEntry[] = [];
     // Native sidecars (initContainers with restartPolicy "Always") run — and
@@ -423,7 +422,7 @@ export class Client {
     for (const c of [...(pod.spec?.containers ?? []), ...sidecars]) {
       for (const p of c.ports ?? []) if (p.containerPort) entries.push({ container: c.name, port: p.containerPort });
     }
-    return { pod: podName, entries };
+    return { pod: podName, pods, entries };
   }
 
   // Resolve the pods backing a row, for drilling into logs (k9s-style Enter).
@@ -468,25 +467,55 @@ export class Client {
   }
 
   // Start a local TCP listener that forwards each connection to pod:remotePort.
-  // Uses exactly the requested localPort and fails loudly if it's taken — no
-  // silent fallback to another port.
-  async startForward(namespace: string, pod: string, remotePort: number, localPort: number): Promise<PortForwardEntry> {
+  // With `via` (a service/workload), each new connection goes to the next of
+  // its ready pods, so traffic spreads and survives rollouts. Uses exactly the
+  // requested localPort and fails loudly if it's taken.
+  async startForward(namespace: string, pod: string, remotePort: number, localPort: number, via?: ForwardVia): Promise<PortForwardEntry> {
+    const id = via ? `${namespace}/${via.kind}/${via.name}:${remotePort}` : `${namespace}/${pod}:${remotePort}`;
+    const entry: PortForwardEntry = { id, namespace, pod, localPort, remotePort, via };
+    const pick = via ? this.podPool(namespace, via, entry) : async () => pod;
     let server: net.Server;
     try {
-      server = await this.listen(namespace, pod, remotePort, localPort);
+      server = await this.listen(namespace, pick, remotePort, localPort);
     } catch (e: any) {
       if (e?.code === "EADDRINUSE") throw new Error(`local port ${localPort} is already in use`);
       throw e;
     }
-    const id = `${namespace}/${pod}:${remotePort}`;
     this.stopForward(id); // replace any existing forward for the same target
     this.pfServers.set(id, server);
-    const entry = { id, namespace, pod, localPort, remotePort };
     this.forwards.push(entry);
     return entry;
   }
 
-  private listen(namespace: string, pod: string, remotePort: number, localPort: number): Promise<net.Server> {
+  // Round-robin over a service/workload's ready pods, re-listed at most every
+  // 5s. Keeps the last good list if a refresh fails or finds none.
+  private podPool(namespace: string, via: ForwardVia, entry: PortForwardEntry): () => Promise<string> {
+    let pods = [entry.pod];
+    let fetchedAt = 0;
+    let inflight: Promise<void> | null = null;
+    let next = 0;
+    return async () => {
+      if (Date.now() - fetchedAt > 5000) {
+        inflight ??= this.workloadPods(via.kind, namespace, via.name)
+          .then((items) => {
+            const names = readyPods(items).map((p) => p.metadata?.name ?? "").filter(Boolean);
+            if (names.length) pods = names;
+          })
+          .catch(() => {})
+          .finally(() => {
+            fetchedAt = Date.now();
+            inflight = null;
+          });
+        await inflight;
+      }
+      const p = pods[next++ % pods.length]!;
+      entry.pod = p;
+      entry.pods = pods.length;
+      return p;
+    };
+  }
+
+  private listen(namespace: string, pick: () => Promise<string>, remotePort: number, localPort: number): Promise<net.Server> {
     return new Promise((resolve, reject) => {
       const server = net.createServer((socket) => {
         // Pipe the client through a PassThrough so bytes that arrive before the
@@ -497,8 +526,8 @@ export class Client {
         const input = new PassThrough();
         socket.pipe(input);
         socket.on("error", () => {});
-        this.pf
-          .portForward(namespace, pod, [remotePort], socket, null, input)
+        pick()
+          .then((pod) => this.pf.portForward(namespace, pod, [remotePort], socket, null, input))
           .catch(() => socket.destroy());
       });
       server.once("error", reject);
@@ -685,6 +714,23 @@ export class Client {
     }
     return res.json();
   }
+}
+
+// Running, not terminating pods; the Ready ones when any are.
+function readyPods(items: k8s.V1Pod[]): k8s.V1Pod[] {
+  const running = items.filter((p) => p.status?.phase === "Running" && !p.metadata?.deletionTimestamp);
+  const ready = running.filter((p) => p.status?.conditions?.some((c) => c.type === "Ready" && c.status === "True"));
+  return ready.length ? ready : running;
+}
+
+// A service targetPort as a pod port number: numeric as-is, a name looked up
+// among the pod's container (and native sidecar) ports.
+function podPort(pod: k8s.V1Pod, target: number | string): number | undefined {
+  if (typeof target === "number") return target;
+  if (/^\d+$/.test(target)) return Number(target);
+  const cs = [...(pod.spec?.containers ?? []), ...(pod.spec?.initContainers ?? [])];
+  for (const c of cs) for (const p of c.ports ?? []) if (p.name === target) return p.containerPort;
+  return undefined;
 }
 
 const SIDECAR = /^(istio-proxy|linkerd-proxy|cloud-sql-proxy|cloudsql-proxy|envoy|vault-agent|.*-sidecar)$/;

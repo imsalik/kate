@@ -27,5 +27,6 @@ export type {
   LogTarget,
   PortEntry,
   PortForwardEntry,
+  ForwardVia,
   Kind,
 } from "./types";

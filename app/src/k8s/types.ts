@@ -39,18 +39,32 @@ export interface ContainerInfo {
   startedAt?: string;
 }
 
+// A forward started from a service/workload: which one, and the port shown
+// for it (the service port, or the container port for workloads).
+export interface ForwardVia {
+  kind: string;
+  name: string;
+  port: number;
+}
+
+// `pod` is the target pod, or for a `via` forward the pod the last connection
+// went to; `pods` is how many ready pods its connections rotate over.
 export interface PortForwardEntry {
   id: string;
   namespace: string;
   pod: string;
   localPort: number;
   remotePort: number;
+  via?: ForwardVia;
+  pods?: number;
 }
 
-// A container/port pair a pod exposes, for the port-forward dialog.
+// A forwardable port for the port-forward dialog: a container's port, or a
+// service port (`container` = its name) mapped to the pod port `target`.
 export interface PortEntry {
   container: string;
   port: number;
+  target?: number;
 }
 
 // A kubeconfig context row, for the Contexts view.

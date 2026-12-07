@@ -3,7 +3,7 @@ import type { PasteEvent } from "@opentui/core";
 import { useEffect, useMemo, useRef, useState } from "react";
 
 import { Client, kindById, canDescribe, canPortForward, canViewLogs, canDrillToPods, canDelete, canExec, isDynamicKind, setDynamicKinds, crdToKind } from "./k8s";
-import type { LogTarget, Table } from "./k8s";
+import type { ForwardVia, LogTarget, Table } from "./k8s";
 import { LogTail } from "./logtail";
 import type { Focus, Status, View } from "./types";
 import { runPodShell } from "./shell";
@@ -678,7 +678,7 @@ export function App() {
   function openPortForward(kind: string, namespace: string, name: string, onlyContainer?: string) {
     client
       .resolveForwardTarget(kind, namespace, name)
-      .then(({ pod, entries }) => {
+      .then(({ pod, pods, entries }) => {
         const scoped = onlyContainer ? entries.filter((e) => e.container === onlyContainer) : entries;
         if (scoped.length === 0) {
           setStatus({
@@ -692,6 +692,8 @@ export function App() {
         pushView({
           kind: "portpick",
           pod: { namespace, name: pod },
+          via: kind === "pods" ? undefined : { kind, name },
+          pods,
           entries: scoped,
           index: 0,
           local: String(scoped[0]!.port),
@@ -709,21 +711,24 @@ export function App() {
     openPortForward(kindId, r.namespace, r.name);
   }
 
-  function startForward(pod: { namespace: string; name: string }, remotePort: number, localPort: number) {
-    // Guard the duplicate: a forward for this exact pod:remotePort already
-    // exists, so don't silently tear it down and re-listen. Point the user at
-    // the forwards view (shift-f) to review or stop it. A *different* remote
-    // port on the same pod is legitimate and still goes through.
-    const dup = client.listForwards().find((f) => f.pod === pod.name && f.remotePort === remotePort);
+  function startForward(pod: { namespace: string; name: string }, remotePort: number, localPort: number, via?: ForwardVia) {
+    // Guard the duplicate: this exact target:remotePort is already forwarded,
+    // so don't silently tear it down and re-listen. Point the user at the
+    // forwards view (shift-f) to review or stop it. A *different* remote port
+    // on the same target is legitimate and still goes through.
+    const target = via ? `${via.kind.replace(/s$/, "")}/${via.name}` : pod.name;
+    const dup = client
+      .listForwards()
+      .find((f) => f.remotePort === remotePort && (via ? f.via?.kind === via.kind && f.via.name === via.name : !f.via && f.pod === pod.name));
     if (dup) {
-      setStatus({ kind: "info", text: `${pod.name}:${remotePort} already forwarded on localhost:${dup.localPort} — shift-f to manage` });
+      setStatus({ kind: "info", text: `${target}:${via?.port ?? remotePort} already forwarded on localhost:${dup.localPort} — shift-f to manage` });
       popView();
       return;
     }
     client
-      .startForward(pod.namespace, pod.name, remotePort, localPort)
+      .startForward(pod.namespace, pod.name, remotePort, localPort, via)
       .then((entry) => {
-        setStatus({ kind: "info", text: `forwarding localhost:${entry.localPort} → ${pod.name}:${entry.remotePort}` });
+        setStatus({ kind: "info", text: `forwarding localhost:${entry.localPort} → ${target}:${via?.port ?? entry.remotePort}` });
         popView(); // close the dialog, back to the list
       })
       .catch((e: any) => setStatus({ kind: "error", text: `port-forward failed: ${e?.message ?? e}` }));
@@ -1228,7 +1233,7 @@ export function App() {
           setStatus({ kind: "error", text: `invalid local port "${view.local}"` });
           return;
         }
-        startForward(view.pod, e.port, local);
+        startForward(view.pod, e.target ?? e.port, local, view.via && { ...view.via, port: e.port });
       };
       const down = key.name === "down" || key.name === "tab" || key.name === "j";
       const up = key.name === "up" || key.name === "k";
@@ -1399,10 +1404,17 @@ export function App() {
   );
   const visible = rows.slice(start, start + tableViewH);
 
-  // Pods with an active port-forward, for the PF column marker.
-  const forwardedPods = useMemo(
-    () => new Set(client.listForwards().map((f) => f.pod)),
-    [stack, tick],
+  // Rows of the current kind with an active port-forward, for the PF marker:
+  // pods forwarded directly, or the service/workload a forward came from.
+  const forwardedNames = useMemo(
+    () =>
+      new Set(
+        client
+          .listForwards()
+          .filter((f) => (kindId === "pods" ? !f.via : f.via?.kind === kindId))
+          .map((f) => (f.via ? f.via.name : f.pod)),
+      ),
+    [stack, tick, kindId],
   );
   const forwardsCount = useMemo(() => client.listForwards().length, [stack, tick, status]);
   // Cluster/user for the active context, for the header (memoized on ctxName).
@@ -1497,7 +1509,7 @@ export function App() {
               kindId={kindId}
               ctxName={ctxName}
               total={rows.length}
-              forwardedPods={forwardedPods}
+              forwardedNames={forwardedNames}
               width={paneContentW}
               onRowClick={onRowClick}
             />

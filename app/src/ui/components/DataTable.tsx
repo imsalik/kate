@@ -6,7 +6,7 @@ import { cellColor } from "../colors";
 // The selected row is shown by its background highlight (+ bold name), so we
 // don't spend a column on a cursor bar. Only the PF marker keeps a gutter.
 const GUTTER = 0;
-const PF_W = 2; // marker gutter ("⇄ " / "  "), pods view only
+const PF_W = 2; // marker gutter ("⇄ " / "  "), port-forwardable kinds only
 
 // The one table renderer used across the app (list view, container picker) so
 // column alignment, the cursor gutter, selection highlight, and semantic cell

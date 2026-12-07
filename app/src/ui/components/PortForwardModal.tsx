@@ -36,13 +36,20 @@ export function PortForwardModal({
       flexDirection="column"
       padding={1}
     >
-      <text fg={C.textDim}>{fit(`${view.pod.name}`, W - 4)}</text>
+      <text fg={C.textDim}>
+        {fit(
+          view.via
+            ? `${view.via.kind.replace(/s$/, "")}/${view.via.name} · ${view.pods} pod${view.pods === 1 ? "" : "s"}, round-robin`
+            : view.pod.name,
+          W - 4,
+        )}
+      </text>
       <text> </text>
 
       {/* Container Port field (←/→ to change) */}
       <box flexDirection="row" backgroundColor={rowBg(0)}>
         <text fg={view.field === 0 ? C.accentLight : C.text}>{view.field === 0 ? "▸ " : "  "}</text>
-        <Label text="Container Port" />
+        <Label text={sel.target ? "Service Port" : "Container Port"} />
         <text fg={view.field === 0 ? C.accent : C.textDim}>{view.entries.length > 1 ? "◂ " : "  "}</text>
         <text fg={C.text}>{`${sel.container}::${sel.port}`}</text>
         <text fg={view.field === 0 ? C.accent : C.textDim}>{view.entries.length > 1 ? " ▸" : ""}</text>
@@ -64,7 +71,9 @@ export function PortForwardModal({
       </box>
 
       <text> </text>
-      <text fg={C.accentLight}>{fit(`  → localhost:${view.local || "?"} → ${sel.port}`, W - 4)}</text>
+      <text fg={C.accentLight}>
+        {fit(`  → localhost:${view.local || "?"} → ${sel.port}${sel.target && sel.target !== sel.port ? ` → pod ${sel.target}` : ""}`, W - 4)}
+      </text>
       <text> </text>
 
       {/* OK / Cancel buttons */}

@@ -1,9 +1,9 @@
 import type { Focus } from "../../types";
-import { type Table, kindById } from "../../k8s";
+import { type Table, canPortForward, kindById } from "../../k8s";
 import { DataTable } from "./DataTable";
 
 // List-view adapter over the shared DataTable: maps kind-specific concerns
-// (the forwarded-pod marker on pods, the active-context highlight, the empty
+// (the port-forward marker, the active-context highlight, the empty
 // message) onto the generic table. All column/layout logic lives in DataTable.
 export function TableView({
   table,
@@ -17,7 +17,7 @@ export function TableView({
   kindId,
   ctxName,
   total,
-  forwardedPods,
+  forwardedNames,
   width,
   onRowClick,
 }: {
@@ -32,7 +32,7 @@ export function TableView({
   kindId: string;
   ctxName: string;
   total: number;
-  forwardedPods: Set<string>;
+  forwardedNames: Set<string>;
   width: number; // pane inner content width, for spreading columns
   onRowClick: (idx: number) => void;
 }) {
@@ -51,7 +51,7 @@ export function TableView({
       selIndex={rowIndex}
       focused={focus === "table"}
       width={width}
-      pfNames={kindId === "pods" ? forwardedPods : undefined}
+      pfNames={canPortForward(kindId) ? forwardedNames : undefined}
       activeName={kindId === "contexts" ? ctxName : undefined}
       emptyText={emptyText}
       onRowClick={onRowClick}
